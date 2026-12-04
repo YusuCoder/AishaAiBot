@@ -32,6 +32,15 @@ export const store = {
     save();
   },
 
+  // Logins of the other shops, which only work through the CRM.
+  shopTokens(shopId) {
+    return state.shopTokens?.[shopId] ?? null;
+  },
+  setShopTokens(shopId, tokens) {
+    state.shopTokens = { ...state.shopTokens, [shopId]: tokens };
+    save();
+  },
+
   get initialized() {
     return state.initialized;
   },

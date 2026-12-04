@@ -1,7 +1,6 @@
 // The AI listing analyzer. It reads offers from Allegro and never changes them. Checks that can be
 // done with plain facts run without AI, so the AI only judges what facts can't show.
 import { createHash } from 'node:crypto';
-import { allegro } from './allegro.js';
 import { reviewListing, translationEnabled } from './translate.js';
 
 const MAX_TITLE = 75;
@@ -119,7 +118,7 @@ function opportunityOf(listing, score) {
 
 const priorityOf = (opportunity) => (opportunity >= 120 ? 'high' : opportunity >= 50 ? 'medium' : 'low');
 
-async function loadListing(offer, sales, unfilled, categories, db) {
+async function loadListing(allegro, offer, sales, unfilled, categories, db) {
   const details = await allegro.offerDetails(offer.id);
   const [smart, rating] = await Promise.all([allegro.offerSmart(offer.id), allegro.offerRating(offer.id)]);
 
@@ -185,7 +184,8 @@ async function aiReview(listing, stored) {
   return { hash, ...review, findings: review.findings.map((finding) => ({ ...finding, source: 'ai' })) };
 }
 
-export async function runListingAudit(auditId, db) {
+export async function runListingAudit(auditId, db, shop) {
+  const { allegro } = shop;
   const progress = (changes) => db('PATCH', `listing_audits?id=eq.${auditId}`, changes, 'return=minimal');
 
   try {
@@ -195,11 +195,11 @@ export async function runListingAudit(auditId, db) {
 
     const sales = await allegro.salesSince(new Date(Date.now() - 30 * 86_400_000));
     const unfilled = await allegro.unfilledParameters();
-    const stored = new Map((await db('GET', 'listings?select=id,content_hash,summary,findings,suggested_title')).map((row) => [row.id, row]));
+    const stored = new Map((await db('GET', `listings?shop_id=eq.${shop.id}&select=id,content_hash,summary,findings,suggested_title`)).map((row) => [row.id, row]));
     const categories = new Map();
 
     const listings = [];
-    for (const offer of offers) listings.push(await loadListing(offer, sales, unfilled, categories, db));
+    for (const offer of offers) listings.push(await loadListing(allegro, offer, sales, unfilled, categories, db));
     const duplicates = findDuplicates(listings);
 
     let next = 0;
@@ -226,6 +226,7 @@ export async function runListingAudit(auditId, db) {
 
         await db('POST', 'listings?on_conflict=id', {
           id: listing.id,
+          shop_id: shop.id,
           name: listing.name,
           image: listing.image,
           category: listing.category,

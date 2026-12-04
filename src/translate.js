@@ -6,7 +6,7 @@ const { apiKey, model, reasoningEffort, teamLanguage } = config.openai;
 
 export const translationEnabled = Boolean(apiKey);
 
-async function complete(system, user, responseFormat) {
+export async function complete(system, user, responseFormat) {
   const res = await fetch('https://api.openai.com/v1/chat/completions', {
     method: 'POST',
     headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
@@ -114,11 +114,11 @@ const REPLY_SCHEMA = {
  * professional and friendly reply in the customer's language — without changing its meaning.
  * @param {string} note what the team member wrote
  * @param {{ conversation: {author: 'Customer'|'Shop'|'Allegro', text: string}[], firstName?: string|null,
- *           situation?: string }} context
+ *           situation?: string, shopName?: string }} context
  * @returns {{ language: string, reply: string, teamVersion: string }}
  */
-export async function composeReply(note, { conversation, firstName, situation }) {
-  const shop = config.shopName ? `the ${config.shopName} team` : 'the shop team';
+export async function composeReply(note, { conversation, firstName, situation, shopName = config.shopName }) {
+  const shop = shopName ? `the ${shopName} team` : 'the shop team';
   const system = [
     `You write replies to customers on behalf of the support team of an online shop selling on Allegro.`,
     `A team member gives you a short note — often informal or just one word like "ok" — plus the recent conversation.`,

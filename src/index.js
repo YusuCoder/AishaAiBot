@@ -1,6 +1,6 @@
 import { config } from './config.js';
 import { store } from './store.js';
-import { allegro, authorizeDevice } from './allegro.js';
+import { allegro } from './allegro.js';
 import { telegram, escapeHtml } from './telegram.js';
 import { translationEnabled, translateForTeam, composeReply } from './translate.js';
 import { crmEnabled, startCrm } from './crm.js';
@@ -666,7 +666,7 @@ async function main() {
   await detectForumMode();
 
   if (!store.tokens) {
-    await authorizeDevice(async (url) => {
+    await allegro.authorize(async (url) => {
       console.log(`\nOpen this link and approve the app in Allegro:\n${url}\n`);
       await telegram.sendMessage(chatId, `🔐 Подключите аккаунт Allegro — откройте ссылку и подтвердите доступ:\n${url}`);
     });
@@ -677,7 +677,7 @@ async function main() {
     `Running in ${forumMode ? 'topics' : 'reply'} mode, translation ${translationEnabled ? `on (${config.openai.model})` : 'off'}. Checking Allegro every ${config.pollIntervalMs / 1000} seconds.`,
   );
   pollAllegro();
-  if (crmEnabled) startCrm();
+  if (crmEnabled) startCrm((text) => telegram.sendMessage(chatId, text)).catch(console.error);
 }
 
 main().catch((err) => {

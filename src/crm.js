@@ -2,16 +2,37 @@
 // second one would invalidate its login. It copies conversations to Supabase, then carries out
 // what staff ask for there: AI drafts, approved replies and translations.
 import { config } from './config.js';
-import { allegro } from './allegro.js';
+import { allegro, createAllegro } from './allegro.js';
+import { store } from './store.js';
 import { composeReply, translateForTeam, translationEnabled } from './translate.js';
 import { runListingAudit } from './listings.js';
+import { invoiceCheckEnabled, runInvoiceCheck } from './invoices.js';
+import { ordersEnabled, syncOrders } from './orders.js';
+import { syncReturns } from './returns.js';
+import { runRequestedImport, syncProducts } from './products.js';
+import { syncCatalog } from './catalog.js';
+import { runRequestedStockSync, syncWarehouseQuietly, warehouseEnabled } from './warehouse.js';
+import { runAllegroActions } from './shipping.js';
+import { readChoices, runChoiceDrafts } from './choices.js';
+import { runDailyChecks } from './dailyChecks.js';
+import { invoiceToolsEnabled, runInvoiceToolJobs } from './invoiceTools.js';
+import { syncInvoicePayments, createRequestedCorrections, createRequestedTestInvoices, queueAutomaticTestInvoices, testInvoicesEnabled } from './testInvoices.js';
 
 const { url, serviceKey } = config.supabase;
 const ISSUE_PREFIX = 'issue:';
 const QUEUE_INTERVAL_MS = 3000;
+const INVOICE_CHECK_INTERVAL_MS = 60 * 60 * 1000;
+const ORDER_SYNC_INTERVAL_MS = 5 * 60 * 1000;
+const PRODUCT_SYNC_INTERVAL_MS = 30 * 60 * 1000;
+const CATALOG_SYNC_INTERVAL_MS = 6 * 60 * 60 * 1000;
+const WAREHOUSE_SYNC_INTERVAL_MS = 15 * 60 * 1000;
+const NOT_CONNECTED = 'This shop is not connected to Allegro yet.';
 const AUTHORS = { BUYER: 'buyer', SELLER: 'seller' };
 
 export const crmEnabled = Boolean(url && serviceKey);
+
+// Connected shops by id. A reply only ever goes out through its own shop's login.
+const shops = new Map();
 
 async function db(method, path, body, prefer) {
   const res = await fetch(`${url}/rest/v1/${path}`, {
@@ -48,8 +69,8 @@ const summary = (messages) => {
 
 // ---------- Copy from Allegro ----------
 
-async function storeThread(thread, known) {
-  const allegroMessages = (await allegro.listMessages(thread.id)).reverse();
+async function storeThread(shop, thread, known) {
+  const allegroMessages = (await shop.allegro.listMessages(thread.id)).reverse();
   const messages = allegroMessages.map((m) => ({
     id: m.id,
     conversation_id: thread.id,
@@ -66,9 +87,10 @@ async function storeThread(thread, known) {
 
   await upsertConversation({
     id: thread.id,
+    shop_id: shop.id,
     kind: 'message',
     buyer_login: thread.interlocutor?.login ?? 'Buyer',
-    ...(offerId ? { offer_id: offerId, offer_title: await allegro.offerTitle(offerId) } : {}),
+    ...(offerId ? { offer_id: offerId, offer_title: await shop.allegro.offerTitle(offerId) } : {}),
     ...(orderId ? { order_id: orderId } : {}),
     ...summary(messages),
     // First copy: trust Allegro's unread flag rather than marking old history as new.
@@ -77,9 +99,10 @@ async function storeThread(thread, known) {
   await insertMessages(messages);
 }
 
-async function storeIssue(issue, isNew) {
+async function storeIssue(shop, issue, seenAt) {
+  const isNew = seenAt === null;
   const id = ISSUE_PREFIX + issue.id;
-  const chat = await allegro.issueChat(issue.id);
+  const chat = await shop.allegro.issueChat(issue.id);
   const messages = chat.map((m) => ({
     id: m.id,
     conversation_id: id,
@@ -89,11 +112,14 @@ async function storeIssue(issue, isNew) {
     sent_at: m.createdAt,
   }));
 
-  const order = isNew && issue.checkoutForm?.id ? await allegro.order(issue.checkoutForm.id) : null;
-  const unread = !['SELLER_REPLIED'].includes(issue.chat?.lastMessage?.status) && issue.currentState?.chatActive;
+  const order = isNew && issue.checkoutForm?.id ? await shop.allegro.order(issue.checkoutForm.id) : null;
+  const lastAt = issue.chat?.lastMessage?.createdAt;
+  const newMessage = messages.some((m) => Date.parse(m.sent_at) > seenAt);
+  const awaitingReply = issue.chat?.lastMessage?.status !== 'SELLER_REPLIED' && Boolean(issue.currentState?.chatActive);
 
   await upsertConversation({
     id,
+    shop_id: shop.id,
     kind: issue.type === 'CLAIM' ? 'complaint' : 'dispute',
     buyer_login: issue.buyer?.login ?? 'Buyer',
     subject: issue.subject,
@@ -102,42 +128,52 @@ async function storeIssue(issue, isNew) {
     due_date: issue.currentState?.chatActive ? (issue.currentState?.statusDueDate ?? null) : null,
     ...(order?.lineItems?.[0] ? { offer_title: order.lineItems[0].offer?.name, offer_id: order.lineItems[0].offer?.id } : {}),
     ...summary(messages),
-    is_unread: Boolean(unread),
+    // The list's time runs slightly ahead of the chat's. Keeping it stops every sync looking like a change.
+    ...(lastAt ? { last_message_at: lastAt } : {}),
+    // Only something new can make it unread, so staff reading it stays read.
+    ...(isNew || newMessage ? { is_unread: awaitingReply } : {}),
   });
   await insertMessages(messages);
 }
 
-async function syncConversations() {
-  const rows = await db('GET', 'conversations?select=id,last_message_at,status');
+async function syncShop(shop) {
+  const rows = await db('GET', `conversations?shop_id=eq.${shop.id}&select=id,last_message_at,status`);
   const known = new Map(rows.map((row) => [row.id, row]));
 
-  for (const thread of await allegro.listThreads()) {
+  for (const thread of await shop.allegro.listThreads()) {
     const row = known.get(thread.id);
     const seenAt = row?.last_message_at ? Date.parse(row.last_message_at) : 0;
-    if (!row || Date.parse(thread.lastMessageDateTime) > seenAt) await storeThread(thread, seenAt);
+    if (!row || Date.parse(thread.lastMessageDateTime) > seenAt) await storeThread(shop, thread, seenAt);
   }
 
-  for (const issue of await allegro.listIssues()) {
+  for (const issue of await shop.allegro.listIssues()) {
     const row = known.get(ISSUE_PREFIX + issue.id);
     const lastAt = issue.chat?.lastMessage?.createdAt;
     const changed =
       !row ||
       row.status !== (issue.currentState?.status ?? null) ||
       (lastAt && Date.parse(lastAt) > Date.parse(row.last_message_at ?? 0));
-    if (changed) await storeIssue(issue, !row);
+    if (changed) await storeIssue(shop, issue, row ? Date.parse(row.last_message_at ?? 0) : null);
+  }
+}
+
+async function syncConversations() {
+  for (const shop of shops.values()) {
+    // One shop's Allegro problem shouldn't stop the other shop.
+    await syncShop(shop).catch((err) => console.error(`CRM sync error (${shop.id}):`, err.message));
   }
 }
 
 // ---------- Carry out what staff asked for ----------
 
-async function refreshConversation(id) {
+async function refreshConversation(shop, id) {
   if (id.startsWith(ISSUE_PREFIX)) {
-    const issue = (await allegro.listIssues()).find((item) => ISSUE_PREFIX + item.id === id);
-    if (issue) await storeIssue(issue, false);
+    const issue = (await shop.allegro.listIssues()).find((item) => ISSUE_PREFIX + item.id === id);
+    if (issue) await storeIssue(shop, issue, Date.now());
     return;
   }
-  const thread = (await allegro.listThreads()).find((item) => item.id === id);
-  if (thread) await storeThread(thread, Date.now());
+  const thread = (await shop.allegro.listThreads()).find((item) => item.id === id);
+  if (thread) await storeThread(shop, thread, Date.now());
 }
 
 const updateOutbox = (id, changes, onlyIfStatus) =>
@@ -160,9 +196,15 @@ async function draftReply(item) {
       `conversation_messages?conversation_id=eq.${encodeURIComponent(item.conversation_id)}&select=author,body&order=sent_at.desc&limit=8`,
     );
     const names = { buyer: 'Customer', seller: 'Shop', allegro: 'Allegro' };
+    const shop = shops.get(conversation.shop_id);
+    if (!shop) {
+      await updateOutbox(item.id, { status: 'failed', error: NOT_CONNECTED });
+      return;
+    }
     const reply = await composeReply(item.input, {
       conversation: recent.reverse().filter((m) => m.body).map((m) => ({ author: names[m.author], text: m.body.slice(0, 1000) })),
-      firstName: conversation.order_id ? await allegro.orderBuyerFirstName(conversation.order_id) : null,
+      firstName: conversation.order_id ? await shop.allegro.orderBuyerFirstName(conversation.order_id) : null,
+      shopName: shop.name,
       situation:
         conversation.kind === 'message'
           ? undefined
@@ -183,16 +225,22 @@ async function draftReply(item) {
 }
 
 async function sendReply(item) {
+  const shop = shops.get(item.conversations?.shop_id);
+  if (!shop) {
+    await updateOutbox(item.id, { status: 'failed', error: NOT_CONNECTED }, 'approved');
+    return;
+  }
+
   // Claiming first means a second pass can never send the same reply twice.
   const claimed = await updateOutbox(item.id, { status: 'sending' }, 'approved');
   if (!claimed?.length) return;
 
   try {
     if (item.conversation_id.startsWith(ISSUE_PREFIX)) {
-      await allegro.sendIssueMessage(item.conversation_id.slice(ISSUE_PREFIX.length), item.draft);
+      await shop.allegro.sendIssueMessage(item.conversation_id.slice(ISSUE_PREFIX.length), item.draft);
     } else {
-      await allegro.sendMessage(item.conversation_id, item.draft);
-      await allegro.markThreadRead(item.conversation_id).catch(() => {});
+      await shop.allegro.sendMessage(item.conversation_id, item.draft);
+      await shop.allegro.markThreadRead(item.conversation_id).catch(() => {});
     }
   } catch (err) {
     console.error('CRM send failed:', err.message);
@@ -201,7 +249,7 @@ async function sendReply(item) {
   }
 
   await updateOutbox(item.id, { status: 'sent' });
-  await refreshConversation(item.conversation_id).catch((err) => console.error('CRM refresh failed:', err.message));
+  await refreshConversation(shop, item.conversation_id).catch((err) => console.error('CRM refresh failed:', err.message));
 }
 
 async function translateRequested() {
@@ -226,23 +274,39 @@ let auditRunning = false;
 
 async function startRequestedAudit() {
   if (auditRunning) return;
-  const [audit] = await db('GET', 'listing_audits?status=eq.pending&select=id&limit=1');
+  const [audit] = await db('GET', 'listing_audits?status=eq.pending&select=id,shop_id&order=created_at&limit=1');
   if (!audit) return;
+  const shop = shops.get(audit.shop_id);
+  if (!shop) {
+    await db('PATCH', `listing_audits?id=eq.${audit.id}`, { status: 'failed', error: NOT_CONNECTED, finished_at: new Date().toISOString() }, 'return=minimal');
+    return;
+  }
   auditRunning = true;
   // Runs alongside the queue, so replies aren't held up while listings are analyzed.
-  runListingAudit(audit.id, db)
+  runListingAudit(audit.id, db, shop)
     .catch((err) => console.error('Listing audit failed:', err.message))
     .finally(() => (auditRunning = false));
 }
 
 async function processQueue() {
-  const items = await db('GET', 'conversation_outbox?status=in.(composing,approved)&select=*&order=created_at');
+  const items = await db('GET', 'conversation_outbox?status=in.(composing,approved)&select=*,conversations(shop_id)&order=created_at');
   for (const item of items) {
     if (item.status === 'composing') await draftReply(item);
     else await sendReply(item);
   }
   await translateRequested();
   await startRequestedAudit();
+  await runRequestedImport(shops, db);
+  if (warehouseEnabled) runRequestedStockSync(db);
+  runAllegroActions(shops, db);
+  runChoiceDrafts(db);
+  runDailyChecks(db);
+  if (invoiceToolsEnabled) runInvoiceToolJobs(db, shops);
+  if (testInvoicesEnabled) {
+    await createRequestedTestInvoices(db);
+    await syncInvoicePayments(db);
+    await createRequestedCorrections(db);
+  }
 }
 
 async function loop(task, name, intervalMs) {
@@ -256,8 +320,54 @@ async function loop(task, name, intervalMs) {
   }
 }
 
-export function startCrm() {
+// ---------- Shops ----------
+
+/** Logs a shop in. The team can approve the link in the wrong Allegro account, so that's checked. */
+async function connectShop(row, client, notify) {
+  await client.authorize((link) =>
+    notify(`🔐 Подключение магазина ${row.name}. Сначала войдите в Allegro в аккаунт этого магазина, затем откройте ссылку:\n${link}`),
+  );
+  const account = await client.me();
+  for (const other of shops.values()) {
+    if ((await other.allegro.me()).id !== account.id) continue;
+    store.setShopTokens(row.id, null);
+    await notify(`❌ Ссылка подтверждена в аккаунте ${account.login} — это ${other.name}, а не ${row.name}. Попробуйте ещё раз.`);
+    return connectShop(row, client, notify);
+  }
+  shops.set(row.id, { ...row, allegro: client });
+  await notify(`✅ Магазин ${row.name} подключён к CRM (аккаунт ${account.login}).`);
+}
+
+async function connectShops(notify) {
+  for (const row of await db('GET', 'shops?select=id,name')) {
+    if (row.id === config.primaryShop) {
+      shops.set(row.id, { ...row, allegro });
+      continue;
+    }
+    const client = createAllegro({ get: () => store.shopTokens(row.id), set: (tokens) => store.setShopTokens(row.id, tokens) });
+    if (store.shopTokens(row.id)) shops.set(row.id, { ...row, allegro: client });
+    // The other shops keep working while this one waits for its approval.
+    else connectShop(row, client, notify).catch((err) => console.error(`Shop ${row.id} not connected:`, err.message));
+  }
+}
+
+export async function startCrm(notify) {
+  await connectShops(notify);
   console.log('CRM connection on.');
   loop(syncConversations, 'sync', config.pollIntervalMs);
   loop(processQueue, 'queue', QUEUE_INTERVAL_MS);
+  if (invoiceCheckEnabled) loop(() => runInvoiceCheck(db), 'invoice check', INVOICE_CHECK_INTERVAL_MS);
+  if (invoiceCheckEnabled) loop(() => syncCatalog(db), 'catalog sync', CATALOG_SYNC_INTERVAL_MS);
+  loop(() => syncProducts([...shops.values()], db), 'product sync', PRODUCT_SYNC_INTERVAL_MS);
+  if (warehouseEnabled) loop(() => syncWarehouseQuietly(db), 'warehouse sync', WAREHOUSE_SYNC_INTERVAL_MS);
+  if (ordersEnabled) {
+    loop(async () => {
+      await syncOrders([...shops.values()], db);
+      // After the orders, so a return for a brand new order finds it.
+      await syncReturns([...shops.values()], db);
+      // New orders of listings where buyers choose colours in the comment.
+      await readChoices(db).catch((err) => console.error('Colour choices error:', err.message));
+      if (testInvoicesEnabled) await queueAutomaticTestInvoices(db);
+    }, 'order sync', ORDER_SYNC_INTERVAL_MS);
+  }
 }

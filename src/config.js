@@ -29,12 +29,27 @@ export const config = {
     reasoningEffort: process.env.OPENAI_REASONING_EFFORT ?? 'low',
     teamLanguage: process.env.TEAM_LANGUAGE || 'Russian',
   },
-  // Used in the signature of AI-written replies, e.g. "Pozdrawiamy, zespół Aisha".
+  // Signs AI-written replies from Telegram. The CRM signs with the name of each shop.
   shopName: process.env.SHOP_NAME || null,
+  // The shop in the `shops` table that Telegram works with.
+  primaryShop: process.env.PRIMARY_SHOP || 'safina',
   // Optional: connects the bot to the web CRM.
   supabase: {
     url: process.env.SUPABASE_URL || null,
     serviceKey: process.env.SUPABASE_SERVICE_ROLE_KEY || null,
   },
+  // Optional: turns on the check for orders without an invoice. Read only.
+  invoices: {
+    baselinkerToken: process.env.BASELINKER_TOKEN || null,
+    fakturowniaUrl: process.env.FAKTUROWNIA_URL || null,
+    fakturowniaToken: process.env.FAKTUROWNIA_TOKEN || null,
+  },
+  // Optional: a separate Fakturownia account for test invoices. Never the real one.
+  testInvoices: {
+    url: process.env.FAKTUROWNIA_TEST_URL || null,
+    token: process.env.FAKTUROWNIA_TEST_TOKEN || null,
+  },
+  // Optional: copies Allegro orders bought from this date onward into the CRM.
+  ordersStartDate: process.env.ORDERS_START_DATE || null,
   pollIntervalMs: Number(process.env.POLL_INTERVAL_SEC || 30) * 1000,
 };
