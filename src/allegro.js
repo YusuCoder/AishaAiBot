@@ -224,6 +224,28 @@ export function createAllegro(tokens) {
       }
     },
 
+    /**
+     * Every order bought between two moments (any status). Allegro returns at most 10,000 results per search,
+     * so a range with more orders is split in halves until each part fits.
+     */
+    async ordersBoughtBetween(from, to) {
+      const range = `lineItems.boughtAt.gte=${from.toISOString()}&lineItems.boughtAt.lte=${to.toISOString()}`;
+      const first = await api('GET', `/order/checkout-forms?${range}&limit=100&offset=0`);
+      if (first.totalCount > 9000 && to - from > 60 * 60 * 1000) {
+        const middle = new Date(from.getTime() + Math.floor((to - from) / 2));
+        const before = await this.ordersBoughtBetween(from, middle);
+        const after = await this.ordersBoughtBetween(new Date(middle.getTime() + 1), to);
+        return [...before, ...after];
+      }
+      const orders = [...first.checkoutForms];
+      for (let offset = 100; offset < first.totalCount && offset < 10000; offset += 100) {
+        const page = await api('GET', `/order/checkout-forms?${range}&limit=100&offset=${offset}`);
+        if (!page.checkoutForms.length) break;
+        orders.push(...page.checkoutForms);
+      }
+      return orders;
+    },
+
     /** Parcel tracking numbers on an order: [{id, waybill, carrierId, ...}]. */
     async orderShipments(orderId) {
       const { shipments } = await api('GET', `/order/checkout-forms/${orderId}/shipments`);

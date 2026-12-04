@@ -102,9 +102,15 @@ def order_facts(order, file_client=None):
     }
 
 
+_buyer_cache = {}
+
+
 def invoice_buyer_tokens(inv):
-    return (tokens(inv.get('buyer_name')) | tokens(inv.get('buyer_first_name')) | tokens(inv.get('buyer_last_name'))
-            | tokens(inv.get('buyer_person')) | tokens(inv.get('buyer_company')))
+    key = inv.get('id') or id(inv)
+    if key not in _buyer_cache:
+        _buyer_cache[key] = (tokens(inv.get('buyer_name')) | tokens(inv.get('buyer_first_name')) | tokens(inv.get('buyer_last_name'))
+                             | tokens(inv.get('buyer_person')) | tokens(inv.get('buyer_company')))
+    return _buyer_cache[key]
 
 
 def evidence(facts, inv, order_lines):
@@ -137,6 +143,10 @@ def evidence(facts, inv, order_lines):
         found['postcode'] = True
     if facts['phone'] and facts['phone'] in (digits(inv.get('buyer_phone'))[-9:], digits(inv.get('buyer_mobile_phone'))[-9:]):
         found['phone'] = True
+    # Comparing products is the slow part, and products alone never link an invoice to a person:
+    # only compare them when something else already does (a month can be ~1,500 orders × ~1,000 invoices).
+    if not found:
+        return found
     score = products_score(order_lines, inv) if order_lines else 0
     if order_lines and score == len(order_lines):
         found['products'] = True

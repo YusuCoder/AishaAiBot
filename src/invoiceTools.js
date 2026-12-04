@@ -171,9 +171,101 @@ export async function mergeSkuEntries(db, existing, entries, source) {
   return counts;
 }
 
+// ─── Orders of a period, straight from Allegro ──────────────────────────────
+
+/** Midnight of a calendar day (YYYY-MM-DD) in Polish time, as a Date. */
+function warsawMidnight(day) {
+  const [y, m, d] = day.split('-').map(Number);
+  const utc = Date.UTC(y, m - 1, d);
+  const zone = new Intl.DateTimeFormat('en-US', { timeZone: 'Europe/Warsaw', timeZoneName: 'shortOffset' })
+    .formatToParts(new Date(utc)).find((part) => part.type === 'timeZoneName')?.value ?? 'GMT+1';
+  const [, sign, hours, minutes] = zone.match(/GMT([+-])(\d{1,2})(?::(\d{2}))?/) ?? [null, '+', '1', '0'];
+  const offset = (Number(hours) * 60 + Number(minutes ?? 0)) * (sign === '-' ? -1 : 1);
+  return new Date(utc - offset * 60 * 1000);
+}
+
+// Payment can come days after the purchase, and Allegro can only search by purchase date.
+const PAYMENT_LOOKBACK_DAYS = 14;
+
+/** A shop's orders paid in a period (cash on delivery: bought in it). Unpaid orders are counted, not listed. */
+export async function findAllegroOrders(shops, { shopId, from, to }, report) {
+  const shop = shops.get(shopId);
+  if (!shop?.allegro) throw new Error('This shop is not connected to Allegro.');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(from ?? '') || !/^\d{4}-\d{2}-\d{2}$/.test(to ?? '') || to < from) {
+    throw new Error('Choose a valid period.');
+  }
+  const start = warsawMidnight(from);
+  const end = new Date(warsawMidnight(to).getTime() + 24 * 60 * 60 * 1000 - 1);
+  const searchFrom = new Date(start.getTime() - PAYMENT_LOOKBACK_DAYS * 24 * 60 * 60 * 1000);
+  report({ stage: 'Reading orders from Allegro' });
+  const orders = await shop.allegro.ordersBoughtBetween(searchFrom, end);
+
+  const rows = [];
+  const counts = { found: 0, cancelled: 0, cashOnDelivery: 0, unpaid: 0, outside: 0 };
+  for (const order of orders) {
+    const bought = (order.lineItems ?? []).map((item) => item.boughtAt).filter(Boolean).sort()[0] ?? null;
+    const cod = order.payment?.type === 'CASH_ON_DELIVERY';
+    const paidAt = order.payment?.finishedAt ?? null;
+    if (!paidAt && !cod) {
+      if (order.status !== 'CANCELLED') counts.unpaid += 1;
+      continue;
+    }
+    const day = new Date(paidAt ?? bought);
+    if (day < start || day > end) {
+      counts.outside += 1;
+      continue;
+    }
+    rows.push({
+      orderId: order.id,
+      paidAt,
+      boughtAt: bought,
+      cashOnDelivery: cod,
+      status: order.status,
+      buyerLogin: order.buyer?.login ?? null,
+      total: Number(order.summary?.totalToPay?.amount ?? 0),
+      currency: order.summary?.totalToPay?.currency ?? null,
+    });
+    counts.found += 1;
+    if (order.status === 'CANCELLED') counts.cancelled += 1;
+    if (cod) counts.cashOnDelivery += 1;
+  }
+  rows.sort((a, b) => String(a.paidAt ?? a.boughtAt).localeCompare(String(b.paidAt ?? b.boughtAt)));
+  return { summary: { ...counts, shopId, shopName: shop.name ?? shopId, from, to }, rows };
+}
+
 async function runJob(db, shops, job) {
   const update = (changes) => db('PATCH', `invoice_tool_jobs?id=eq.${job.id}`, changes, 'return=minimal');
   await update({ status: 'running', started_at: new Date().toISOString(), progress: { stage: 'Starting' } });
+  if (job.kind === 'allegro_orders') {
+    try {
+      const result = await findAllegroOrders(shops, job.params ?? {}, (progress) => update({ progress }).catch(() => {}));
+      // The list as a clean Excel for downloading; the list itself is the result, so a failure here isn't fatal.
+      let resultPath = null;
+      const dir = await mkdtemp(join(tmpdir(), 'invoice-tool-'));
+      try {
+        const data = join(dir, 'orders.json');
+        const output = join(dir, 'orders.xlsx');
+        const spec = join(dir, 'job.json');
+        await writeFile(data, JSON.stringify(result));
+        await writeFile(spec, JSON.stringify({ kind: 'order_list', input: data, output }));
+        await runTool(spec, () => {});
+        const name = `allegro_orders_${String(result.summary.shopName ?? '').replace(/\W+/g, '_')}_${result.summary.from}_${result.summary.to}.xlsx`;
+        resultPath = `${job.id}/${name}`;
+        await upload(resultPath, output);
+      } catch (err) {
+        console.error('Order list Excel not made:', err.message);
+        resultPath = null;
+      } finally {
+        await rm(dir, { recursive: true, force: true }).catch(() => {});
+      }
+      await update({ status: 'done', result, result_path: resultPath, progress: null, finished_at: new Date().toISOString() });
+      console.log('Invoice tool allegro_orders done:', JSON.stringify(result.summary));
+    } catch (err) {
+      console.error('Invoice tool allegro_orders failed:', err.message);
+      await update({ status: 'failed', error: String(err.message).slice(0, 500), progress: null, finished_at: new Date().toISOString() });
+    }
+    return;
+  }
   const dir = await mkdtemp(join(tmpdir(), 'invoice-tool-'));
   try {
     // Pasted order IDs arrive as .txt, lists and check results as .xlsx.
