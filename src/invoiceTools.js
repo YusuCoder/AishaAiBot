@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { config } from './config.js';
+import { fakturownia } from './fakturowniaAccounts.js';
 
 const BUCKET = 'invoice-tools';
 const SCRIPT = fileURLToPath(new URL('../scripts/tool_job.py', import.meta.url));
@@ -17,7 +18,7 @@ const PYTHON = process.env.PYTHON || 'python3';
 const PROGRESS_EVERY_MS = 1500;
 const JOB_TIMEOUT_MS = 45 * 60 * 1000;
 
-export const invoiceToolsEnabled = Boolean(process.env.MAIN_FAKTUROWNIA_URL && process.env.MAIN_FAKTUROWNIA_TOKEN);
+export const invoiceToolsEnabled = () => Boolean(fakturownia('main'));
 
 let running = false;
 let recovered = false;
@@ -43,7 +44,11 @@ async function upload(path, from) {
 /** Runs tool_job.py, passing its progress on; resolves with its result or rejects with its message. */
 export function runTool(jobFile, onProgress) {
   return new Promise((resolve, reject) => {
-    const child = spawn(PYTHON, [SCRIPT, jobFile], { env: process.env, stdio: ['ignore', 'pipe', 'pipe'] });
+    // The scripts take the real account from these variables, which win over the .env file.
+    const account = fakturownia('main');
+    if (!account) return reject(new Error('No Fakturownia account is set. Add it in Settings → Integrations.'));
+    const env = { ...process.env, MAIN_FAKTUROWNIA_URL: account.url, MAIN_FAKTUROWNIA_TOKEN: account.token };
+    const child = spawn(PYTHON, [SCRIPT, jobFile], { env, stdio: ['ignore', 'pipe', 'pipe'] });
     let buffer = '';
     let result = null;
     let failure = null;

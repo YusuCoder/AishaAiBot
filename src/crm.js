@@ -17,6 +17,8 @@ import { readChoices, runChoiceDrafts } from './choices.js';
 import { runDailyChecks } from './dailyChecks.js';
 import { invoiceToolsEnabled, runInvoiceToolJobs } from './invoiceTools.js';
 import { syncInvoicePayments, createRequestedCorrections, createRequestedTestInvoices, queueAutomaticTestInvoices, testInvoicesEnabled } from './testInvoices.js';
+import { loadFakturowniaAccounts, runFakturowniaChecks } from './fakturowniaAccounts.js';
+import { runAllegroConnections, startAllegroConnections } from './allegroConnections.js';
 
 const { url, serviceKey } = config.supabase;
 const ISSUE_PREFIX = 'issue:';
@@ -297,12 +299,15 @@ async function processQueue() {
   await translateRequested();
   await startRequestedAudit();
   await runRequestedImport(shops, db);
-  if (warehouseEnabled) runRequestedStockSync(db);
+  await loadFakturowniaAccounts(db);
+  runFakturowniaChecks(db);
+  runAllegroConnections();
+  if (warehouseEnabled()) runRequestedStockSync(db);
   runAllegroActions(shops, db);
   runChoiceDrafts(db);
   runDailyChecks(db);
-  if (invoiceToolsEnabled) runInvoiceToolJobs(db, shops);
-  if (testInvoicesEnabled) {
+  if (invoiceToolsEnabled()) runInvoiceToolJobs(db, shops);
+  if (testInvoicesEnabled()) {
     await createRequestedTestInvoices(db);
     await syncInvoicePayments(db);
     await createRequestedCorrections(db);
@@ -351,15 +356,38 @@ async function connectShops(notify) {
   }
 }
 
+// Requests the CRM is waiting on. One that was running when the bot stopped will never finish on its own,
+// and the CRM would show it as running forever (e.g. "Importing from Allegro…"): mark those as failed.
+const REQUEST_TABLES = ['product_imports', 'stock_syncs', 'listing_audits', 'allegro_actions'];
+
+async function failInterruptedRequests() {
+  for (const table of REQUEST_TABLES) {
+    try {
+      const stuck = await db('PATCH', `${table}?status=eq.running`, {
+        status: 'failed', error: 'Stopped because the server restarted. Run it again.', finished_at: new Date().toISOString(),
+      }, 'return=representation');
+      if (stuck?.length) console.log(`Marked ${stuck.length} interrupted ${table} as failed.`);
+    } catch (err) {
+      console.error(`Interrupted ${table} not cleared:`, err.message);
+    }
+  }
+}
+
 export async function startCrm(notify) {
-  await connectShops(notify);
+  // Shops connect from the CRM's Settings → Integrations; before that migration is applied, through Telegram links.
+  const managed = await startAllegroConnections({ db, shops, primaryShop: config.primaryShop, primaryClient: allegro, notify });
+  if (!managed) await connectShops(notify);
+  await failInterruptedRequests();
+  await loadFakturowniaAccounts(db, { force: true });
   console.log('CRM connection on.');
   loop(syncConversations, 'sync', config.pollIntervalMs);
   loop(processQueue, 'queue', QUEUE_INTERVAL_MS);
-  if (invoiceCheckEnabled) loop(() => runInvoiceCheck(db), 'invoice check', INVOICE_CHECK_INTERVAL_MS);
-  if (invoiceCheckEnabled) loop(() => syncCatalog(db), 'catalog sync', CATALOG_SYNC_INTERVAL_MS);
+  // These loops run always and skip a turn while their account isn't set, so a Fakturownia account added in the
+  // CRM settings starts working without a restart.
+  loop(async () => { if (invoiceCheckEnabled()) await runInvoiceCheck(db); }, 'invoice check', INVOICE_CHECK_INTERVAL_MS);
+  loop(async () => { if (invoiceCheckEnabled()) await syncCatalog(db); }, 'catalog sync', CATALOG_SYNC_INTERVAL_MS);
   loop(() => syncProducts([...shops.values()], db), 'product sync', PRODUCT_SYNC_INTERVAL_MS);
-  if (warehouseEnabled) loop(() => syncWarehouseQuietly(db), 'warehouse sync', WAREHOUSE_SYNC_INTERVAL_MS);
+  loop(async () => { if (warehouseEnabled()) syncWarehouseQuietly(db); }, 'warehouse sync', WAREHOUSE_SYNC_INTERVAL_MS);
   if (ordersEnabled) {
     loop(async () => {
       await syncOrders([...shops.values()], db);
@@ -367,7 +395,7 @@ export async function startCrm(notify) {
       await syncReturns([...shops.values()], db);
       // New orders of listings where buyers choose colours in the comment.
       await readChoices(db).catch((err) => console.error('Colour choices error:', err.message));
-      if (testInvoicesEnabled) await queueAutomaticTestInvoices(db);
+      if (testInvoicesEnabled()) await queueAutomaticTestInvoices(db);
     }, 'order sync', ORDER_SYNC_INTERVAL_MS);
   }
 }

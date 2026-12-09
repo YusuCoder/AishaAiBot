@@ -2,8 +2,10 @@
 // confirms that invoice exists. Both are only read here: this never creates or changes anything.
 // The invoices read from Fakturownia are also copied to the CRM for its invoices page.
 import { config } from './config.js';
+// Named apart from the local `fakturownia` lists of invoices below.
+import { fakturownia as fakturowniaAccount } from './fakturowniaAccounts.js';
 
-const { baselinkerToken, fakturowniaUrl, fakturowniaToken } = config.invoices;
+const { baselinkerToken } = config.invoices;
 const DAY = 86_400;
 const WINDOW_DAYS = 60;
 // Invoices normally follow within two days, so younger orders aren't reported yet.
@@ -17,7 +19,7 @@ const CANCELLED = /anul|cancel/i;
 const FRESH_START = '2026-11-01';
 const FRESH_START_TIME = Date.parse(`${FRESH_START}T00:00:00+01:00`) / 1000;
 
-export const invoiceCheckEnabled = Boolean(baselinkerToken && fakturowniaUrl && fakturowniaToken);
+export const invoiceCheckEnabled = () => Boolean(baselinkerToken && fakturowniaAccount('main'));
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -64,7 +66,8 @@ async function loadFakturowniaInvoices(since) {
   const range = `period=more&date_from=${day(since)}&date_to=${day(Date.now() / 1000)}`;
   for (let page = 1; ; page += 1) {
     await sleep(FAKTUROWNIA_DELAY_MS);
-    const res = await fetch(`${fakturowniaUrl}/invoices.json?${range}&per_page=${PAGE_SIZE}&page=${page}&api_token=${encodeURIComponent(fakturowniaToken)}`);
+    const { url, token } = fakturowniaAccount('main');
+    const res = await fetch(`${url}/invoices.json?${range}&per_page=${PAGE_SIZE}&page=${page}&api_token=${encodeURIComponent(token)}`);
     if (!res.ok) throw new Error(`Fakturownia ${res.status}`);
     const list = await res.json();
     invoices.push(...list);
@@ -145,7 +148,7 @@ const COPY_BATCH = 500;
 function invoiceCopies(fakturownia, baselinkerInvoices, orders, sources) {
   const orderOf = new Map(baselinkerInvoices.map((invoice) => [numberKey(invoice.number), invoice.order_id]));
   const ordersById = new Map(orders.map((order) => [order.order_id, order]));
-  const account = fakturowniaUrl.replace(/\/$/, '');
+  const account = fakturowniaAccount('main').url;
   const seenAt = new Date().toISOString();
   const byId = new Map(fakturownia.map((invoice) => [invoice.id, invoice]));
   // A correction belongs to the order of the invoice it changes.

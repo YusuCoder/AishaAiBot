@@ -2,18 +2,21 @@
 // They carry the real buyer but a made-up seller and a test note, so they can never pass as real.
 // The buyer's email is left out on purpose: with no address, nothing can ever be sent to them.
 // Nothing here talks to Allegro or the real Fakturownia account.
-import { config } from './config.js';
+import { fakturownia, testIsReal } from './fakturowniaAccounts.js';
 
-const { url, token } = config.testInvoices;
 const DEFAULT_TAX = 23;
 const DAY_MS = 86_400_000;
 const SYNC_RETRY_MS = 5 * 60 * 1000;
 const FAKE_SELLER_TAX_NUMBER = '1111111111';
 
-// A test invoice must never reach the real account, so a matching address turns this off.
-const sameAsReal = Boolean(url && config.invoices.fakturowniaUrl) && new URL(url).host === new URL(config.invoices.fakturowniaUrl).host;
+// A test invoice must never reach the real account, so a matching address turns this off. Both accounts can
+// change in the CRM settings at any time, so this is asked again before every call.
+export const testInvoicesEnabled = () => Boolean(fakturownia('test')) && !testIsReal();
 
-export const testInvoicesEnabled = Boolean(url && token) && !sameAsReal;
+function testAccount() {
+  if (!testInvoicesEnabled()) throw new Error('No separate test Fakturownia account is set.');
+  return fakturownia('test');
+}
 
 // Invoice dates follow the Polish calendar, whatever the server or browser clock says.
 const polishDay = (date) => new Date(date).toLocaleDateString('sv', { timeZone: 'Europe/Warsaw' });
@@ -106,6 +109,7 @@ export function buildInvoice(order, positions) {
 }
 
 async function updateInvoice(id, invoice) {
+  const { url, token } = testAccount();
   const res = await fetch(`${url}/invoices/${id}.json`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
@@ -119,6 +123,7 @@ async function updateInvoice(id, invoice) {
 }
 
 async function createInvoice(invoice) {
+  const { url, token } = testAccount();
   const res = await fetch(`${url}/invoices.json`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Accept: 'application/json' },

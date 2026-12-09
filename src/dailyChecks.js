@@ -3,6 +3,7 @@
 // database (daily_check_findings) plus Fakturownia's KSeF status, read only; the AI just writes a
 // short summary of what matters most.
 import { config } from './config.js';
+import { fakturownia } from './fakturowniaAccounts.js';
 import { complete, translationEnabled } from './translate.js';
 
 const START_HOUR = 7;
@@ -16,7 +17,6 @@ const SCHEDULE_EVERY_MS = 10 * 60_000;
 let running = false;
 let scheduledAt = 0;
 
-const { fakturowniaUrl, fakturowniaToken } = config.invoices;
 
 const warsawDay = (date = new Date()) => date.toLocaleDateString('sv-SE', { timeZone: 'Europe/Warsaw' });
 const warsawHour = (date = new Date()) => Number(date.toLocaleString('en-GB', { timeZone: 'Europe/Warsaw', hour: '2-digit', hour12: false }));
@@ -41,12 +41,13 @@ const MEANINGS = {
 
 /** Invoices of the last two weeks that KSeF hasn't accepted. Fakturownia is only read. */
 export async function ksefFinding() {
-  if (!fakturowniaUrl || !fakturowniaToken) return null;
+  const account = fakturownia('main');
+  if (!account) return null;
   const from = new Date(Date.now() - KSEF_DAYS * 86_400_000).toISOString().slice(0, 10);
   const to = new Date().toISOString().slice(0, 10);
   const bad = [];
   for (let page = 1; page <= MAX_PAGES; page += 1) {
-    const res = await fetch(`${fakturowniaUrl.replace(/\/$/, '')}/invoices.json?period=more&date_from=${from}&date_to=${to}&per_page=${PAGE_SIZE}&page=${page}&api_token=${encodeURIComponent(fakturowniaToken)}`);
+    const res = await fetch(`${account.url}/invoices.json?period=more&date_from=${from}&date_to=${to}&per_page=${PAGE_SIZE}&page=${page}&api_token=${encodeURIComponent(account.token)}`);
     if (!res.ok) throw new Error(`Fakturownia invoices answered ${res.status}`);
     const invoices = await res.json();
     for (const invoice of invoices) {

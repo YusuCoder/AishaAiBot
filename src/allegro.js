@@ -63,6 +63,52 @@ async function authorizeDevice(tokens, onLink) {
   throw new Error('Allegro authorization link expired, restart the bot to get a new one');
 }
 
+/**
+ * The same approval as authorizeDevice, in steps, for the CRM's Connect button: start() gives the link, then
+ * poll() is called now and then until it returns tokens. Nothing waits in between, so a cancel is just forgetting it.
+ */
+export async function startDeviceLogin() {
+  const res = await fetch(`${authUrl}/device`, {
+    method: 'POST',
+    headers: { Authorization: BASIC, 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ client_id: clientId }),
+  });
+  if (!res.ok) throw new Error(`Allegro did not start the login (${res.status}).`);
+  const device = await res.json();
+  return {
+    deviceCode: device.device_code,
+    link: device.verification_uri_complete,
+    expiresAt: Date.now() + device.expires_in * 1000,
+    intervalMs: (device.interval || 5) * 1000,
+  };
+}
+
+/** { tokens } once approved, { pending: true, slowDown } while waiting; throws when refused or expired. */
+export async function pollDeviceLogin(deviceCode) {
+  const params = new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:device_code', device_code: deviceCode });
+  const res = await fetch(`${authUrl}/token?${params}`, { method: 'POST', headers: { Authorization: BASIC } });
+  const body = await res.json().catch(() => ({}));
+  if (res.ok) {
+    return { tokens: { accessToken: body.access_token, refreshToken: body.refresh_token, expiresAt: Date.now() + body.expires_in * 1000 } };
+  }
+  if (body.error === 'authorization_pending') return { pending: true };
+  if (body.error === 'slow_down') return { pending: true, slowDown: true };
+  if (body.error === 'access_denied') throw new Error('The approval was refused in Allegro.');
+  if (body.error === 'expired_token' || body.error === 'invalid_grant') throw new Error('The approval link expired. Press Connect again.');
+  throw new Error(`Allegro refused the login (${body.error ?? res.status}).`);
+}
+
+/** What a login may do, read from its access token (a JWT with a scope claim). */
+export function tokenScopes(accessToken) {
+  try {
+    const payload = JSON.parse(Buffer.from(accessToken.split('.')[1], 'base64url').toString('utf8'));
+    const scope = payload.scope ?? payload.scp ?? [];
+    return (Array.isArray(scope) ? scope : String(scope).split(' ')).filter(Boolean).sort();
+  } catch {
+    return [];
+  }
+}
+
 async function refreshTokens(tokens) {
   const params = new URLSearchParams({
     grant_type: 'refresh_token',
@@ -75,7 +121,7 @@ async function refreshTokens(tokens) {
   const body = await res.json();
   if (!res.ok) {
     tokens.set(null);
-    throw new Error(`Allegro token refresh failed (${body.error}). Restart the bot to log in again.`);
+    throw new Error(`Allegro token refresh failed (${body.error}). Reconnect the shop in the CRM: Settings → Integrations.`);
   }
   saveTokenResponse(tokens, body);
 }
@@ -129,6 +175,12 @@ export function createAllegro(tokens) {
     /** The Allegro account behind this login. */
     me() {
       return api('GET', '/me');
+    },
+
+    /** Throws unless this login may read the shop's orders (one order is asked for). */
+    async canReadOrders() {
+      await api('GET', '/order/checkout-forms?limit=1');
+      return true;
     },
 
     /** Most recently active threads first. */

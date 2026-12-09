@@ -2,23 +2,24 @@
 // each Allegro offer is linked to its warehouse product. The CRM's own name and prices live in
 // other columns, which this copy never touches. Fakturownia is only read here: every call
 // is a GET, so nothing in the real account can change. Test invoices use a separate account.
-import { config } from './config.js';
+import { fakturownia } from './fakturowniaAccounts.js';
 
-const { fakturowniaUrl, fakturowniaToken } = config.invoices;
 const PAGE_SIZE = 100;
 const MAX_PAGES = 100;
 const WRITE_CHUNK = 500;
 const FAKTUROWNIA_DELAY_MS = 250;
 
-export const warehouseEnabled = Boolean(fakturowniaUrl && fakturowniaToken);
+export const warehouseEnabled = () => Boolean(fakturownia('main'));
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let syncRunning = false;
 
 async function get(path, params = {}) {
   await sleep(FAKTUROWNIA_DELAY_MS);
-  const query = new URLSearchParams({ ...params, api_token: fakturowniaToken });
-  const res = await fetch(`${fakturowniaUrl.replace(/\/$/, '')}/${path}?${query}`, { method: 'GET' });
+  const account = fakturownia('main');
+  if (!account) throw new Error('No Fakturownia account set');
+  const query = new URLSearchParams({ ...params, api_token: account.token });
+  const res = await fetch(`${account.url}/${path}?${query}`, { method: 'GET' });
   if (!res.ok) throw new Error(`Fakturownia ${path} answered ${res.status}`);
   return res.json();
 }
