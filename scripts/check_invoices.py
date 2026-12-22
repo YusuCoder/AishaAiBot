@@ -48,6 +48,24 @@ def load_env():
 ENV = load_env()
 FAKTUROWNIA = (ENV.get('MAIN_FAKTUROWNIA_URL') or '').rstrip('/')
 
+# Jacquard towels: the warehouse product is a whole set, but spisanie files and the SKU dictionary count them
+# in towels. Only the WZ turns towels into the share of a set (1 towel of a 4-set = 0.25).
+TOWELS_PER_SET = {'TWL-70140-JAKARD': 2, 'TWL-100150-JAKARD': 2, 'TWL-5090-JAKARD': 4}
+# How a check result names a dictionary line that gives the share of a set where towels are expected.
+SHARE_SOURCE = 'SKU dictionary (share of a set, not towels)'
+
+
+def not_whole_towels(code, qty):
+    """True when a quantity of a towel set can't be a number of towels: it is a share of a set (like 0.25),
+    which the WZ would divide a second time."""
+    if str(code or '').strip().upper() not in TOWELS_PER_SET:
+        return False
+    try:
+        qty = float(qty or 0)
+    except (TypeError, ValueError):
+        return False
+    return abs(qty - round(qty)) > 1e-6
+
 
 def require_env():
     missing = [k for k in ('MAIN_FAKTUROWNIA_URL', 'MAIN_FAKTUROWNIA_TOKEN') if not ENV.get(k)]
@@ -319,7 +337,9 @@ def with_allegro_items(lines, allegro, sku_map=None, unknown=None, warehouse=Non
                 for part in known.get('components') or []:
                     out.append(line | base | {'product': str(part.get('code') or '').upper(), 'offer': offer.get('id'),
                                               'qty': round(float(item.get('quantity') or 0) * float(part.get('units') or 1), 4),
-                                              'type': offer.get('name'), 'source': 'dictionary'})
+                                              'type': offer.get('name'), 'source': 'dictionary',
+                                              # Marked here, where the units are known: 4 bought × 0.25 looks whole later.
+                                              'share': not_whole_towels(part.get('code'), part.get('units') or 1)})
                 continue
             out.append(line | base | {'product': offer.get('name'), 'qty': item.get('quantity'), 'offer': offer.get('id'),
                                       'source': 'allegro'})
@@ -361,7 +381,8 @@ def learn_pairs(lines, allegro):
                 code = str(row['product']).strip().upper()
                 parts[code] = parts.get(code, 0) + float(row.get('qty') or 0)
             components = [{'code': code, 'units': round(qty / bought, 4)} for code, qty in parts.items() if qty > 0]
-            if not components:
+            # A file that gives towel sets as shares of a set must not teach the dictionary those shares.
+            if not components or any(not_whole_towels(part['code'], part['units']) for part in components):
                 continue
             entry = {'key': key, 'label': (item.get('offer') or {}).get('name'), 'components': components, 'offerId': offer_id}
             if key in learned and learned[key]['components'] != components:
@@ -413,6 +434,10 @@ def read_sku_list(path):
                     units = float(str(cell('units') or 1).replace(',', '.'))
                 except ValueError:
                     units = 1.0
+                if not_whole_towels(code, units):
+                    # Towel sets are counted in towels; a share of a set (0.25) would be divided again by the WZ.
+                    skipped += 1
+                    continue
                 entry = entries.setdefault(key, {'key': key, 'label': str(cell('label') or '') or None, 'components': []})
                 entry['components'].append({'code': code, 'units': units if units > 0 else 1.0})
             if entries:
@@ -687,6 +712,7 @@ def write_report(out, start_day, end_day, lines, results, order_ids):
             line['login'], line['product'], line['type'], line['size'], line['color'], line['qty'], line['offer'],
             inv.get('number', ''), inv.get('issue_date', ''), inv.get('buyer_name', ''),
             float(inv['price_gross']) if inv.get('price_gross') else '', inv.get('currency', ''), r['how'],
+            SHARE_SOURCE if line.get('share') else
             {'allegro': 'Allegro (no warehouse code)', 'dictionary': 'SKU dictionary'}.get(line.get('source'), 'file'),
         ])
         ws.cell(ws.max_row, 1).fill = PatternFill('solid', fgColor=fills[r['status']])

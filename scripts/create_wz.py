@@ -26,12 +26,12 @@ from openpyxl.utils import get_column_letter
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import check_invoices  # noqa: E402
-from check_invoices import ENV, FAKTUROWNIA, ToolError, http_json, progress, require_env  # noqa: E402
+from check_invoices import (ENV, FAKTUROWNIA, SHARE_SOURCE, TOWELS_PER_SET, ToolError, http_json,  # noqa: E402
+                            not_whole_towels, progress, require_env)
 
 TOKEN = ENV.get('MAIN_FAKTUROWNIA_TOKEN') or ''
 # Sets sold one towel at a time: the WZ takes off the sold share of a set (1 towel of a 2-set = 0.5).
-# The spisanie file counts towels; the warehouse product is the whole set.
-TOWELS_PER_SET = {'TWL-70140-JAKARD': 2, 'TWL-100150-JAKARD': 2, 'TWL-5090-JAKARD': 4}
+# The spisanie file counts towels; the warehouse product is the whole set (TOWELS_PER_SET in check_invoices).
 # Lines that are a delivery, not goods leaving the warehouse.
 DELIVERY = re.compile(r'^(shipment|allegro\b|wysy[łl]k|dostaw|kurier|paczk|przesy[łl]k|inpost|dpd|dhl|gls|ups|orlen|poczta|fedex)', re.I)
 
@@ -84,7 +84,7 @@ def read_check(path, include_check, approved=()):
         if not (status == 'Invoice found' or (status in ('Check by hand', 'AI match') and (include_check or number in approved))):
             continue
         entry = invoices.setdefault(number, {'orders': set(), 'client': r[col['Client']], 'goods': collections.OrderedDict(),
-                                             'no_codes': False})
+                                             'no_codes': False, 'shares': set()})
         entry['orders'].add(r[col['Allegro order id']])
         if source_col is not None and str(r[source_col] or '').startswith('Allegro'):
             # A line the SKU dictionary didn't know: its product is an Allegro offer title, not a warehouse code.
@@ -93,6 +93,11 @@ def read_check(path, include_check, approved=()):
         code = str(r[col['Product']] or '').strip().upper()
         if code:
             entry['goods'][code] = entry['goods'].get(code, 0) + float(r[col['Qty']] or 0)
+            # Towel sets are counted in towels. A line that gives the share of a set instead (0.25) would be
+            # divided a second time: checked line by line, because 0.25 + 0.75 adds up to a whole number.
+            marked = source_col is not None and str(r[source_col] or '') == SHARE_SOURCE
+            if code in TOWELS_PER_SET and (marked or not_whole_towels(code, r[col['Qty']])):
+                entry['shares'].add(code)
     return invoices
 
 
@@ -223,6 +228,12 @@ def run_wz(check_file, apply=False, limit=0, include_check=False, approved=()):
         if info.get('no_codes'):
             row.update(status='NEEDS A LOOK', note='an order line has no warehouse product yet: assign its SKU in the '
                                                   'SKU dictionary (or check with the spisanie file), then check again')
+            continue
+        if info.get('shares'):
+            codes = ', '.join(sorted(info['shares']))
+            row.update(status='NEEDS A LOOK', note=f"{codes} is given as a share of a set (like 0.25), not in towels: "
+                                                  'set its units in the SKU dictionary (or its quantity in the file) to '
+                                                  'the number of towels, 1 for one towel, then check again')
             continue
         actions, problems = plan_for(info['goods'], products)
         row['lines'] = '\n'.join(f"{a['quantity']:g} × {a['name']} · buy {a['price_note']} = {a['quantity'] * a['purchase_price_net']:.2f} zł" for a in actions)
